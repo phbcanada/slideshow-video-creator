@@ -7,7 +7,9 @@ Requires PySide6 and pyqtgraph (see requirements.txt). Rendering is
 handled separately by render.py, which consumes the JSON this app exports.
 """
 import argparse
+import signal
 import sys
+from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QApplication
 
 from widgets.main_window import MainWindow
@@ -29,6 +31,25 @@ def main():
     if args.project_json:
         win.load_project(args.project_json)
     win.show()
+
+    # Ctrl+C in the terminal sends SIGINT, but Qt's event loop is a C-level
+    # loop that only hands control back to the Python interpreter
+    # occasionally — so Python's default SIGINT handling (raise
+    # KeyboardInterrupt) ends up firing in the middle of whatever Qt/
+    # pyqtgraph call happens to be running at that moment, which is what
+    # produced the "Error calling Python override of
+    # QGraphicsWidget::boundingRect()" crash. Installing our own handler
+    # that just asks the app to quit — and a periodic no-op timer, so the
+    # interpreter actually gets scheduled often enough to notice the
+    # signal at all — is the standard fix for this in PySide6/PyQt apps.
+    # win.close() rather than app.quit() so this still goes through
+    # MainWindow.closeEvent()'s unsaved-changes prompt instead of
+    # bypassing it.
+    signal.signal(signal.SIGINT, lambda *_: win.close())
+    _sigint_pump = QTimer()
+    _sigint_pump.timeout.connect(lambda: None)
+    _sigint_pump.start(200)
+
     sys.exit(app.exec())
 
 

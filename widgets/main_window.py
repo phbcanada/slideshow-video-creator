@@ -28,12 +28,12 @@ from PySide6.QtMultimedia import QMediaPlayer, QAudioOutput
 from PySide6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QTableWidget,
     QTableWidgetItem, QDoubleSpinBox, QCheckBox, QFileDialog, QMessageBox,
-    QLabel, QPushButton, QStatusBar, QHeaderView, QProgressDialog,
+    QLabel, QPushButton, QStatusBar, QHeaderView, QProgressDialog, QSlider,
 )
 
 from models import Project, ImageSlide, Transition, AudioTrack
 from audio import extract_envelope, get_duration
-from widgets.thumbnails import ThumbnailList
+from widgets.thumbnails import ThumbnailList, ID_ROLE
 from widgets.timeline import TimelineWidget
 
 DEFAULT_FADE = 0.5
@@ -63,6 +63,8 @@ class MainWindow(QMainWindow):
         self.render_dialog: Optional[QProgressDialog] = None
         self._render_canceled = False
         self._syncing_selection = False  # re-entrancy guard for thumbnail <-> image-list selection sync
+        self._dirty = False  # True once the in-memory project differs from what's on disk
+        self._loading = False  # True while load_project() is repopulating state, to suppress dirty-marking
 
         self.player = QMediaPlayer(self)
         self.audio_output = QAudioOutput(self)
@@ -72,6 +74,7 @@ class MainWindow(QMainWindow):
         self._playback_timer = QTimer(self)
         self._playback_timer.setInterval(PLAYHEAD_TICK_MS)
         self._playback_timer.timeout.connect(self._on_playback_tick)
+        self._playback_selected_boundary: Optional[int] = None  # last "upcoming" row we selected
 
         self._build_ui()
         self._build_menu()
@@ -84,7 +87,19 @@ class MainWindow(QMainWindow):
         self._play_pause_shortcut = QShortcut(QKeySequence(Qt.Key_Space), self)
         self._play_pause_shortcut.activated.connect(self._toggle_playback)
 
+        # "Ctrl+D" in a QKeySequence string is Qt's portable spelling —
+        # it becomes Cmd+D on macOS automatically, no platform branching
+        # needed.
+        self._duplicate_shortcut = QShortcut(QKeySequence("Ctrl+D"), self)
+        self._duplicate_shortcut.activated.connect(self._duplicate_selected_image)
+
+        self._save_shortcut = QShortcut(QKeySequence("Ctrl+S"), self)
+        self._save_shortcut.activated.connect(self._save_current)
+        self._save_as_shortcut = QShortcut(QKeySequence("Ctrl+Shift+S"), self)
+        self._save_as_shortcut.activated.connect(self._save_project_as)
+
         self._restore_window_state()
+        self._update_window_title()
 
     # -- window geometry persistence ---------------------------------------
     def _restore_window_state(self) -> None:
@@ -97,35 +112,139 @@ class MainWindow(QMainWindow):
             self.restoreGeometry(geometry)
 
     def closeEvent(self, event) -> None:
+        if not self._confirm_discard_changes("closing"):
+            event.ignore()
+            return
         QSettings().setValue("window/geometry", self.saveGeometry())
+        QSettings().setValue("audio/volume", self.volume_slider.value())
         super().closeEvent(event)
+
+    # -- unsaved-changes tracking -------------------------------------------
+    def _mark_dirty(self) -> None:
+        if self._loading:
+            return
+        self._dirty = True
+        self._update_window_title()
+
+    def _mark_clean(self) -> None:
+        self._dirty = False
+        self._update_window_title()
+
+    def _update_window_title(self) -> None:
+        name = Path(self.current_project_path).name if self.current_project_path else "Untitled"
+        star = "*" if self._dirty else ""
+        self.setWindowTitle(f"{name}{star} — Slideshow Editor")
+
+    def _confirm_discard_changes(self, verb: str) -> bool:
+        """If there are unsaved changes, ask before an action (closing the
+        window, opening a different project, rendering) that would
+        otherwise lose or ignore them. Returns True if it's safe to
+        proceed."""
+        if not self._dirty:
+            return True
+        if verb == "rendering":
+            # No sensible "discard" option here — render.py reads the JSON
+            # file, not this window's state, so the only choices are save
+            # first or don't render.
+            buttons = QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Cancel
+            message = (
+                "You have unsaved changes. Rendering uses the last saved file, not what's "
+                "on screen — save now?"
+            )
+        else:
+            buttons = (
+                QMessageBox.StandardButton.Save
+                | QMessageBox.StandardButton.Discard
+                | QMessageBox.StandardButton.Cancel
+            )
+            message = f"You have unsaved changes. Save before {verb}?"
+        choice = QMessageBox.question(
+            self, "Unsaved changes", message, buttons, QMessageBox.StandardButton.Save,
+        )
+        if choice == QMessageBox.StandardButton.Discard:
+            return True
+        if choice == QMessageBox.StandardButton.Save:
+            return self._save_current()
+        return False  # Cancel
+
+    def _save_current(self) -> bool:
+        """Save to the already-known path if there is one — no dialog at
+        all — otherwise fall back to Save As. Returns True if the project
+        ended up saved, False if the user backed out or validation
+        failed."""
+        if self.current_project_path:
+            return self._save_project(self.current_project_path)
+        return self._save_project_as()
+
+    def _save_project_as(self) -> bool:
+        if not self.audio_path:
+            QMessageBox.warning(self, "No audio", "Load an audio track first.")
+            return False
+        if not self.images:
+            QMessageBox.warning(self, "No images", "Add at least one image.")
+            return False
+        # Default to the current filename, if there is one, rather than
+        # always "project.json" — makes this useful for re-saving under a
+        # tweaked name instead of just picking a location from scratch.
+        default_name = Path(self.current_project_path).name if self.current_project_path else "project.json"
+        path, _ = QFileDialog.getSaveFileName(self, "Save Project As", default_name, "JSON (*.json)")
+        if not path:
+            return False
+        return self._save_project(path)
+
+    def _save_project(self, path: str) -> bool:
+        project = self._build_project()
+        problems = project.validate()
+        if problems:
+            QMessageBox.warning(self, "Project has issues", "\n".join(problems))
+            return False
+        project.save(path)
+        self.current_project_path = path
+        self._mark_clean()
+        self.statusBar().showMessage(f"Saved {path}", 5000)
+        return True
+
+    def _build_project(self) -> Project:
+        return Project(
+            resolution=(1920, 1080),
+            fps=30,
+            duration=self.audio_duration,
+            audio_tracks=[AudioTrack(path=self.audio_path)] if self.audio_path else [],
+            images=[ImageSlide(path=e["path"], fit=e["fit"], enabled=e["enabled"]) for e in self.images],
+            transitions=[Transition(at=b, fade=f) for b, f in zip(self.boundaries, self.fades)],
+        )
 
     # -- CLI entry point ---------------------------------------------------
     def load_project(self, path: str) -> None:
         """Load a project JSON given a path (used by both the Open dialog
         and the `python app.py project.json` command-line argument)."""
-        project = Project.load(path)
-        self.thumbnails.clear()
-        self.images = []
-        self._next_id = 0
-        for img in project.images:
-            self.images.append({
-                "id": self._next_id, "path": img.path, "fit": img.fit, "enabled": img.enabled,
-            })
-            self._next_id += 1
+        self._loading = True  # suppress dirty-marking while state gets repopulated below
+        try:
+            project = Project.load(path)
+            self.thumbnails.clear()
+            self.images = []
+            self._next_id = 0
+            for img in project.images:
+                self.images.append({
+                    "id": self._next_id, "path": img.path, "fit": img.fit, "enabled": img.enabled,
+                })
+                self._next_id += 1
 
-        if project.audio_tracks:
-            self.audio_path = project.audio_tracks[0].path
-            self.timeline.set_waveform(extract_envelope(self.audio_path), project.duration)
-            self._load_audio_into_player()
-        self.audio_duration = project.duration
-        self.boundaries = [t.at for t in project.transitions]
-        self.fades = [t.fade for t in project.transitions]
-        self.duration_label.setText(f"Duration: {project.duration:.1f}s")
-        self.current_project_path = str(path)
+            if project.audio_tracks:
+                self.audio_path = project.audio_tracks[0].path
+                self.timeline.set_waveform(extract_envelope(self.audio_path), project.duration)
+                self._load_audio_into_player()
+            self.audio_duration = project.duration
+            self.boundaries = [t.at for t in project.transitions]
+            self.fades = [t.fade for t in project.transitions]
+            self.duration_label.setText(f"Duration: {project.duration:.1f}s")
+            self.current_project_path = str(path)
 
-        pairs = [(e["id"], e["path"]) for e in self.images if e["enabled"]]
-        self.thumbnails.add_images(pairs)  # triggers _on_order_changed -> _sync_ui_from_state
+            pairs = [(e["id"], e["path"]) for e in self.images if e["enabled"]]
+            self.thumbnails.add_images(pairs)  # triggers _on_order_changed -> _sync_ui_from_state
+        finally:
+            self._loading = False
+        self._mark_clean()
 
     # -- UI construction --------------------------------------------------
     def _build_ui(self):
@@ -136,6 +255,7 @@ class MainWindow(QMainWindow):
         self.thumbnails = ThumbnailList()
         self.thumbnails.orderChanged.connect(self._on_order_changed)
         self.thumbnails.itemSelectionChanged.connect(self._on_thumbnail_selected)
+        self.thumbnails.itemDoubleClicked.connect(self._on_thumbnail_double_clicked)
         root.addWidget(self.thumbnails)
 
         self.timeline = TimelineWidget()
@@ -145,35 +265,59 @@ class MainWindow(QMainWindow):
         root.addWidget(self.timeline, stretch=3)
 
         transport = QHBoxLayout()
+        transport.addStretch(1)
         self.play_btn = QPushButton("Play")
         self.play_btn.setEnabled(False)
         self.play_btn.clicked.connect(self._toggle_playback)
+        # Fixed width (sized off the wider of "Play"/"Pause", plus button
+        # chrome) so toggling the label doesn't reflow the row it's in.
+        self.play_btn.setFixedWidth(self.play_btn.fontMetrics().horizontalAdvance("Pause") + 28)
         transport.addWidget(self.play_btn)
+
         self.time_label = QLabel("0:00 / 0:00")
+        self.time_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        # Same idea — sized for a generous worst case ("99:59 / 99:59")
+        # so it doesn't resize as the digits change during playback.
+        self.time_label.setFixedWidth(self.time_label.fontMetrics().horizontalAdvance("99:59 / 99:59") + 8)
         transport.addWidget(self.time_label)
+
+        transport.addSpacing(20)
+        transport.addWidget(QLabel("Volume:"))
+        self.volume_slider = QSlider(Qt.Orientation.Horizontal)
+        self.volume_slider.setRange(0, 100)
+        self.volume_slider.setFixedWidth(120)
+        self.volume_slider.setValue(QSettings().value("audio/volume", 100, type=int))
+        self.volume_slider.valueChanged.connect(self._on_volume_changed)
+        transport.addWidget(self.volume_slider)
+
         transport.addStretch(1)
         root.addLayout(transport)
 
         # "Image list": one row per image (enable checkbox, filename, fade
         # into the next image), including disabled images — it's the only
         # place a disabled image (removed from the thumbnail strip above)
-        # can be found again to re-enable it.
-        self.image_table = QTableWidget(0, 3)
-        self.image_table.setHorizontalHeaderLabels(["Enabled", "Filename", "Fade to next (s)"])
+        # can be found again to re-enable it. No max-height cap (below) so
+        # it can share vertical stretch with the timeline instead of
+        # staying pinned to a fixed size while the timeline absorbs all
+        # extra window height.
+        self.image_table = QTableWidget(0, 4)
+        self.image_table.setHorizontalHeaderLabels(["Enabled", "Filename", "Fade to next (s)", "Duration"])
         self.image_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
-        self.image_table.setMaximumHeight(200)
+        self.image_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeToContents)
+        self.image_table.setMinimumHeight(120)
         self.image_table.setSelectionBehavior(QTableWidget.SelectRows)
         self.image_table.setSelectionMode(QTableWidget.SingleSelection)
         self.image_table.itemSelectionChanged.connect(self._on_image_row_selected)
-        root.addWidget(self.image_table)
+        self.image_table.cellDoubleClicked.connect(self._on_image_cell_double_clicked)
+        root.addWidget(self.image_table, stretch=2)
 
         controls = QHBoxLayout()
         self.duration_label = QLabel("Duration: 0.0s")
         controls.addWidget(self.duration_label)
         controls.addStretch(1)
-        export_btn = QPushButton("Export Project JSON…")
-        export_btn.clicked.connect(self.export_json)
-        controls.addWidget(export_btn)
+        save_btn = QPushButton("Save")
+        save_btn.clicked.connect(self._save_current)
+        controls.addWidget(save_btn)
         render_btn = QPushButton("Render")
         render_btn.clicked.connect(self.render_project)
         controls.addWidget(render_btn)
@@ -187,7 +331,8 @@ class MainWindow(QMainWindow):
         m.addAction("Open Audio…", self.open_audio)
         m.addSeparator()
         m.addAction("Open Project JSON…", self.open_project)
-        m.addAction("Export Project JSON…", self.export_json)
+        m.addAction("Save", self._save_current)
+        m.addAction("Save As…", self._save_project_as)
         m.addSeparator()
         m.addAction("Quit", self.close)
 
@@ -228,44 +373,22 @@ class MainWindow(QMainWindow):
         self._sync_ui_from_state()
 
     def open_project(self):
+        if not self._confirm_discard_changes("opening a different project"):
+            return
         path, _ = QFileDialog.getOpenFileName(self, "Open project", "", "JSON (*.json)")
         if not path:
             return
         self.load_project(path)
-
-    def export_json(self):
-        if not self.audio_path:
-            QMessageBox.warning(self, "No audio", "Load an audio track first.")
-            return
-        if not self.images:
-            QMessageBox.warning(self, "No images", "Add at least one image.")
-            return
-
-        project = Project(
-            resolution=(1920, 1080),
-            fps=30,
-            duration=self.audio_duration,
-            audio_tracks=[AudioTrack(path=self.audio_path)],
-            images=[ImageSlide(path=e["path"], fit=e["fit"], enabled=e["enabled"]) for e in self.images],
-            transitions=[Transition(at=b, fade=f) for b, f in zip(self.boundaries, self.fades)],
-        )
-        problems = project.validate()
-        if problems:
-            QMessageBox.warning(self, "Project has issues", "\n".join(problems))
-            return
-
-        path, _ = QFileDialog.getSaveFileName(self, "Export project JSON", "project.json", "JSON (*.json)")
-        if not path:
-            return
-        project.save(path)
-        self.current_project_path = path
-        self.statusBar().showMessage(f"Saved {path}", 5000)
 
     # -- playback -----------------------------------------------------
     def _load_audio_into_player(self):
         self.player.setSource(QUrl.fromLocalFile(self.audio_path))
         self.play_btn.setEnabled(True)
         self.time_label.setText(f"0:00 / {_fmt_time(self.audio_duration)}")
+        self._playback_selected_boundary = None  # don't carry over a stale index from the last file
+
+    def _on_volume_changed(self, value: int) -> None:
+        self.audio_output.setVolume(value / 100.0)
 
     def _toggle_playback(self):
         if not self.play_btn.isEnabled():
@@ -293,6 +416,32 @@ class MainWindow(QMainWindow):
         self.timeline.set_playhead(t)
         self.timeline.autoscroll_to_playhead(t)
         self.time_label.setText(f"{_fmt_time(t)} / {_fmt_time(self.audio_duration)}")
+        self._update_playback_selection(t)
+
+    def _update_playback_selection(self, t: float) -> None:
+        """Keep the *upcoming* transition (and its image, in both the
+        thumbnail strip and the image list) selected as playback advances.
+        "Upcoming" is the first boundary time still ahead of the playhead —
+        bisect_right gives exactly that index, and since row `i`'s own
+        outgoing transition is boundaries[i] everywhere else in this file
+        (_on_transition_clicked, duplicate, drag-crossover...), that same
+        index doubles as the row to select. Re-selecting only happens when
+        this index actually changes, i.e. right as playback crosses a
+        marker — not on every ~33ms tick.
+        """
+        if not self.boundaries:
+            return
+        row = bisect.bisect_right(self.boundaries, t)
+        if row == self._playback_selected_boundary:
+            return
+        self._playback_selected_boundary = row
+        self._syncing_selection = True
+        try:
+            self._select_image_row(row)
+            self.thumbnails.select_by_id(self.images[row]["id"])
+        finally:
+            self._syncing_selection = False
+        self._reveal_transition_for_row(row)
 
     def _on_seek_requested(self, t: float):
         """User either dragged the playhead line, or double-clicked open
@@ -308,6 +457,12 @@ class MainWindow(QMainWindow):
     def render_project(self):
         if not self.current_project_path:
             QMessageBox.information(self, "Nothing to render", "Export (save) the project first.")
+            return
+        # render.py reads the JSON file, not this window's in-memory state —
+        # if there are unsaved edits, rendering now would silently use the
+        # stale on-disk version. No "render anyway" option: either save
+        # first or cancel.
+        if not self._confirm_discard_changes("rendering"):
             return
         if self.render_process is not None and self.render_process.state() != QProcess.NotRunning:
             QMessageBox.information(self, "Already rendering", "A render is already in progress.")
@@ -424,6 +579,24 @@ class MainWindow(QMainWindow):
 
         self._reset_boundaries_if_needed()
         self._sync_ui_from_state()
+
+        # Re-sync selection now that self.images reflects the new order.
+        # The thumbnail widget already keeps the dragged item selected
+        # throughout the drag (see ThumbnailList._reorder_to), but the
+        # itemSelectionChanged signal that selection triggers fires mid-
+        # drag, before self.images had caught up to the new order — so the
+        # row/transition it revealed at that point was stale. Redo it here
+        # now that image order, boundaries, and the table are consistent.
+        image_id = self.thumbnails.selected_id()
+        if image_id is not None:
+            row = next((i for i, e in enumerate(self.images) if e["id"] == image_id), None)
+            if row is not None:
+                self._syncing_selection = True
+                try:
+                    self._select_image_row(row)
+                finally:
+                    self._syncing_selection = False
+                self._reveal_transition_for_row(row)
 
     def _on_boundary_moved(self, index: int, new_time: float):
         """A transition marker finished being dragged. This fires once per
@@ -542,6 +715,7 @@ class MainWindow(QMainWindow):
     def _sync_ui_from_state(self):
         self.timeline.set_boundaries(self.boundaries, self.fades)
         self._refresh_table()
+        self._mark_dirty()
 
     def _refresh_table(self):
         """Rebuild the image list from the master image list (all images,
@@ -573,9 +747,31 @@ class MainWindow(QMainWindow):
             else:
                 self.image_table.removeCellWidget(i, 2)  # last row: no next image to fade into
 
+        self._update_durations()
+
+    def _update_durations(self) -> None:
+        """Fill in the info-only Duration column: on-screen exposure time,
+        derived the same way Project.clips() does in models.py (a
+        crossfade extends each side's visible time by half the fade), but
+        never stored — just recomputed from self.boundaries/self.fades.
+        Split out from _refresh_table() so a lone fade edit can refresh
+        just this column (see _on_fade_changed) without rebuilding every
+        row's checkbox/spinbox widgets.
+        """
+        n = len(self.images)
+        for i, entry in enumerate(self.images):
+            start = 0.0 if i == 0 else self.boundaries[i - 1] - self.fades[i - 1] / 2
+            end = self.audio_duration if i == n - 1 else self.boundaries[i] + self.fades[i] / 2
+            duration_item = QTableWidgetItem(f"{max(0.0, end - start):.2f}s")
+            duration_item.setFlags(duration_item.flags() & ~Qt.ItemIsEditable)
+            duration_item.setForeground(QColor("black") if entry["enabled"] else QColor("gray"))
+            self.image_table.setItem(i, 3, duration_item)
+
     def _on_fade_changed(self, index: int, value: float):
         self.fades[index] = value
         self.timeline.set_fade(index, value)
+        self._update_durations()
+        self._mark_dirty()
 
     def _on_image_row_selected(self):
         if self._syncing_selection:
@@ -656,3 +852,83 @@ class MainWindow(QMainWindow):
         # add_item()/remove_by_id() above synchronously emit orderChanged,
         # which re-syncs boundaries/fades and rebuilds this table — nothing
         # left to do here.
+
+    # -- duplicate image ----------------------------------------------------
+    def _duplicate_selected_image(self) -> None:
+        """Ctrl+D (Cmd+D on macOS) — duplicate whichever image is currently
+        selected in the image list."""
+        rows = {idx.row() for idx in self.image_table.selectedIndexes()}
+        if len(rows) != 1:
+            return
+        row = next(iter(rows))
+        if row >= len(self.images):
+            return
+        self._duplicate_image(self.images[row]["id"])
+
+    def _on_thumbnail_double_clicked(self, item) -> None:
+        image_id = item.data(ID_ROLE)
+        if image_id is not None:
+            self._duplicate_image(image_id)
+
+    def _on_image_cell_double_clicked(self, row: int, column: int) -> None:
+        if column != 1 or row >= len(self.images):  # filename column only
+            return
+        self._duplicate_image(self.images[row]["id"])
+
+    def _duplicate_image(self, image_id: int) -> None:
+        """Insert a copy of the image with this id immediately after it.
+
+        The new image's timing is carved out of the original's own
+        on-screen slot (split in half) rather than following
+        _reset_boundaries_if_needed()'s normal "images appended" rule,
+        which only makes sense for growth at the very end — inserting in
+        the middle needs a boundary inserted at the matching position, not
+        tacked on after the last one.
+        """
+        idx = next((i for i, e in enumerate(self.images) if e["id"] == image_id), None)
+        if idx is None:
+            return
+        orig = self.images[idx]
+
+        orig_start = self.boundaries[idx - 1] if idx > 0 else 0.0
+        orig_end = self.boundaries[idx] if idx < len(self.boundaries) else self.audio_duration
+        mid = (orig_start + orig_end) / 2
+
+        # Replicate the original's existing fade (its fade-to-next, or if
+        # it has none — the last image — its fade-from-previous) for the
+        # new original-to-duplicate transition, rather than a hard cut.
+        # Clamped to the new half-slot's length so it can't ask for a
+        # longer fade than the slot it's now in has room for.
+        desired_fade = self.fades[idx] if idx < len(self.fades) else (self.fades[idx - 1] if idx > 0 else DEFAULT_FADE)
+        half_span = max(0.0, (orig_end - orig_start) / 2)
+        new_fade = min(desired_fade, half_span)
+
+        new_entry = {
+            "id": self._next_id, "path": orig["path"], "fit": orig["fit"], "enabled": orig["enabled"],
+        }
+        self._next_id += 1
+
+        self.images.insert(idx + 1, new_entry)
+        self.boundaries.insert(idx, mid)
+        self.fades.insert(idx, new_fade)
+
+        if new_entry["enabled"]:
+            # Position among enabled thumbnails = count of enabled images
+            # before it in the master list (same rule _on_enabled_toggled
+            # uses). add_item() emits orderChanged -> _on_order_changed,
+            # which finds self.images/boundaries already consistent (we
+            # just made them so, above) and ends up a no-op reconciliation
+            # that still refreshes the timeline/table for us.
+            thumb_index = sum(1 for e in self.images[:idx + 1] if e["enabled"])
+            self.thumbnails.add_item(new_entry["id"], new_entry["path"], index=thumb_index)
+        else:
+            self._sync_ui_from_state()
+
+        new_row = idx + 1
+        self._syncing_selection = True
+        try:
+            self._select_image_row(new_row)
+            self.thumbnails.select_by_id(new_entry["id"])
+        finally:
+            self._syncing_selection = False
+        self._reveal_transition_for_row(new_row)

@@ -10,12 +10,17 @@ click-and-drag-edge interactions.
 """
 from __future__ import annotations
 
-from typing import List
+from typing import List, Optional
 
 import numpy as np
 import pyqtgraph as pg
 from PySide6.QtCore import Signal, Qt
 from PySide6.QtWidgets import QWidget, QVBoxLayout
+
+NORMAL_LINE_PEN = pg.mkPen("#ffcc00", width=2)
+SELECTED_LINE_PEN = pg.mkPen("#ff4444", width=3)
+NORMAL_REGION_BRUSH = pg.mkBrush(255, 200, 0, 60)
+SELECTED_REGION_BRUSH = pg.mkBrush(255, 60, 60, 100)
 
 
 class TimelineWidget(QWidget):
@@ -31,6 +36,7 @@ class TimelineWidget(QWidget):
         self._fades: List[float] = []
         self._lines: List[pg.InfiniteLine] = []
         self._regions: List[pg.LinearRegionItem] = []
+        self._selected_index: Optional[int] = None
 
         self.plot = pg.PlotWidget(background="#1e1e1e")
         self.plot.setMouseEnabled(x=True, y=False)
@@ -62,6 +68,10 @@ class TimelineWidget(QWidget):
     def set_boundaries(self, boundaries: List[float], fades: List[float]) -> None:
         """boundaries: N-1 cut times for N images. fades: matching durations."""
         assert len(boundaries) == len(fades)
+        if len(boundaries) != len(self._boundaries):
+            # Structural change (images added/removed) — any prior
+            # highlighted transition may no longer refer to the same one.
+            self._selected_index = None
         self._boundaries = list(boundaries)
         self._fades = list(fades)
         self._redraw_markers()
@@ -79,10 +89,11 @@ class TimelineWidget(QWidget):
         self._regions = []
 
         for i, (b, f) in enumerate(zip(self._boundaries, self._fades)):
+            selected = i == self._selected_index
             region = pg.LinearRegionItem(
                 values=(b - f / 2, b + f / 2),
                 movable=False,
-                brush=pg.mkBrush(255, 200, 0, 60),
+                brush=SELECTED_REGION_BRUSH if selected else NORMAL_REGION_BRUSH,
                 pen=pg.mkPen(None),
             )
             self.plot.addItem(region)
@@ -90,12 +101,18 @@ class TimelineWidget(QWidget):
 
             line = pg.InfiniteLine(
                 pos=b, angle=90, movable=True,
-                pen=pg.mkPen("#ffcc00", width=2),
+                pen=SELECTED_LINE_PEN if selected else NORMAL_LINE_PEN,
                 bounds=[0, self._duration],
             )
             line.sigPositionChangeFinished.connect(
                 lambda ln=line, idx=i: self._on_line_moved(idx, ln)
             )
+            # sigClicked fires for a plain click (no drag) — distinct from
+            # sigPositionChangeFinished, which only fires after an actual
+            # drag. Guarded with hasattr since it's a less universally-known
+            # part of the API than the drag signals.
+            if hasattr(line, "sigClicked"):
+                line.sigClicked.connect(lambda ln, ev, idx=i: self._on_line_clicked(idx))
             self.plot.addItem(line)
             self._lines.append(line)
 
@@ -106,8 +123,51 @@ class TimelineWidget(QWidget):
         self._regions[index].setRegion((new_time - f / 2, new_time + f / 2))
         self.boundaryMoved.emit(index, new_time)
 
+    def _on_line_clicked(self, index: int) -> None:
+        # Restyle in place — do NOT call _redraw_markers() here. This runs
+        # synchronously from inside pyqtgraph's own click-event dispatch
+        # (GraphicsScene.mouseReleaseEvent -> sendClickEvent), which still
+        # holds a live reference to the very InfiniteLine that was clicked
+        # and touches it again right after this handler returns. Removing
+        # and recreating that line mid-dispatch deletes its underlying Qt
+        # object out from under pyqtgraph, which then crashes with
+        # "Internal C++ object (InfiniteLine) already deleted."
+        self._selected_index = index
+        self._apply_selection_highlight()
+        self.boundaryClicked.emit(index)
+
     def boundaries(self) -> List[float]:
         return list(self._boundaries)
 
     def fades(self) -> List[float]:
         return list(self._fades)
+
+    def _apply_selection_highlight(self) -> None:
+        """Update just the pen/brush of the already-existing lines/regions
+        to reflect self._selected_index, without removing or recreating
+        any of them (see _on_line_clicked for why that matters)."""
+        for i, (line, region) in enumerate(zip(self._lines, self._regions)):
+            selected = i == self._selected_index
+            line.setPen(SELECTED_LINE_PEN if selected else NORMAL_LINE_PEN)
+            region.setBrush(SELECTED_REGION_BRUSH if selected else NORMAL_REGION_BRUSH)
+
+    # -- selection sync (from thumbnail/image-list picks) -------------------
+    def reveal_boundary(self, index: int) -> None:
+        """Highlight the transition at `index` and, if it's currently
+        outside the visible x-range, scroll the plot (minimally — same
+        zoom level, just re-centered) so it comes into view.
+        """
+        if index < 0 or index >= len(self._boundaries):
+            return
+        self._selected_index = index
+        self._apply_selection_highlight()
+
+        t = self._boundaries[index]
+        view_box = self.plot.getPlotItem().getViewBox()
+        (x_min, x_max), _ = view_box.viewRange()
+        if x_min <= t <= x_max:
+            return  # already visible — leave the current zoom/pan alone
+        span = max(x_max - x_min, 1.0)
+        new_min = max(0.0, min(t - span / 2, self._duration - span))
+        new_max = new_min + span
+        self.plot.getPlotItem().setXRange(new_min, new_max, padding=0)

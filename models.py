@@ -44,13 +44,14 @@ class AudioTrack:
 class ImageSlide:
     path: str
     fit: str = "contain"    # contain (default: whole image visible, padded) | cover (crop to fill) | stretch
+    enabled: bool = True    # disabled images are kept in the file but skipped at render time
 
     def to_dict(self) -> dict:
         return asdict(self)
 
     @classmethod
     def from_dict(cls, d: dict) -> "ImageSlide":
-        return cls(path=d["path"], fit=d.get("fit", "contain"))
+        return cls(path=d["path"], fit=d.get("fit", "contain"), enabled=bool(d.get("enabled", True)))
 
 
 @dataclass
@@ -131,6 +132,26 @@ class Project:
             ))
         return clips
 
+    def rendered_clips(self) -> List[Clip]:
+        """clips(), minus disabled images, with the freed-up time absorbed
+        by their neighbors so the result is gapless: where two surviving
+        clips already overlapped (no disabled image sat between them) the
+        original crossfade is kept as-is; where a disabled image left a
+        hole, that hole is split evenly between the two neighbors with a
+        hard cut at the midpoint. This is what render.py actually renders.
+        """
+        kept = [c for c, img in zip(self.clips(), self.images) if img.enabled]
+        if not kept:
+            return []
+        result = [Clip(**vars(c)) for c in kept]
+        for a, b in zip(result, result[1:]):
+            gap = b.start - a.end
+            if gap > 0:
+                mid = a.end + gap / 2
+                a.end, a.fade_out = mid, 0.0
+                b.start, b.fade_in = mid, 0.0
+        return result
+
     # -- validation -------------------------------------------------------
     def validate(self) -> List[str]:
         """Return a list of human-readable problems. Empty list == OK."""
@@ -182,6 +203,8 @@ class Project:
                         f"Image {c.image!r} has non-positive on-screen duration "
                         f"({c.duration:.2f}s) — its neighboring fades overlap too much."
                     )
+            if not any(img.enabled for img in self.images):
+                problems.append("No enabled images to render.")
 
         return problems
 

@@ -15,11 +15,17 @@ mouseReleaseEvent avoids that machinery entirely: press-and-hold an item,
 drag past a small threshold, and the item under the cursor swaps position
 live as you move. Simpler to reason about and to verify by inspection than
 the QDrag pipeline's many interacting virtual methods.
+
+This widget only ever displays *enabled* images — MainWindow keeps the
+full image list (enabled and disabled) and adds/removes items here to
+match. Each item carries the image's stable id (assigned by MainWindow),
+not just its path, so a disabled-then-re-enabled image can be removed and
+reinserted precisely even if another image shares the same file path.
 """
 from __future__ import annotations
 
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 from PySide6.QtCore import Qt, Signal, QSize, QPoint
 from PySide6.QtGui import QIcon
@@ -28,13 +34,16 @@ from PySide6.QtWidgets import (
 )
 
 
+ID_ROLE = Qt.UserRole + 2
+
+
 class ThumbnailList(QListWidget):
     """Horizontal icon-mode list. Press-and-drag an item to reorder; emits
-    orderChanged with the new ordered list of image paths whenever the
-    order changes (by drag or by add/remove).
+    orderChanged with the new ordered list of image ids whenever the order
+    changes (by drag, or by add/remove).
     """
 
-    orderChanged = Signal(list)
+    orderChanged = Signal(list)  # List[int] of image ids, in the new order
 
     def __init__(self, parent=None, thumb_size: int = 120):
         super().__init__(parent)
@@ -54,12 +63,34 @@ class ThumbnailList(QListWidget):
         self._dragging = False
 
     # -- population -----------------------------------------------------
-    def add_images(self, paths: List[str]) -> None:
-        for p in paths:
-            item = QListWidgetItem(QIcon(p), Path(p).name)
-            item.setData(Qt.UserRole, str(p))
-            item.setToolTip(str(p))
+    def add_item(self, image_id: int, path: str, index: Optional[int] = None) -> None:
+        """Add a single image, optionally inserted at a specific row (used
+        to put a re-enabled image back where it belongs)."""
+        item = QListWidgetItem(QIcon(path), Path(path).name)
+        item.setData(Qt.UserRole, str(path))
+        item.setData(ID_ROLE, image_id)
+        item.setToolTip(str(path))
+        if index is None or index >= self.count():
             self.addItem(item)
+        else:
+            self.insertItem(index, item)
+        self._emit_order()
+
+    def add_images(self, pairs: List[Tuple[int, str]]) -> None:
+        """Bulk-append (image_id, path) pairs, in order."""
+        for image_id, path in pairs:
+            item = QListWidgetItem(QIcon(path), Path(path).name)
+            item.setData(Qt.UserRole, str(path))
+            item.setData(ID_ROLE, image_id)
+            item.setToolTip(str(path))
+            self.addItem(item)
+        self._emit_order()
+
+    def remove_by_id(self, image_id: int) -> None:
+        for i in range(self.count()):
+            if self.item(i).data(ID_ROLE) == image_id:
+                self.takeItem(i)
+                break
         self._emit_order()
 
     def remove_selected(self) -> None:
@@ -69,6 +100,31 @@ class ThumbnailList(QListWidget):
 
     def image_paths(self) -> List[str]:
         return [self.item(i).data(Qt.UserRole) for i in range(self.count())]
+
+    def image_ids(self) -> List[int]:
+        return [self.item(i).data(ID_ROLE) for i in range(self.count())]
+
+    def selected_id(self) -> Optional[int]:
+        """The id of the single selected thumbnail, or None if zero or more
+        than one are selected."""
+        items = self.selectedItems()
+        if len(items) != 1:
+            return None
+        return items[0].data(ID_ROLE)
+
+    def select_by_id(self, image_id: int) -> bool:
+        """Select and scroll to the thumbnail with this id (used when the
+        matching row is picked in the image list). Returns False if the
+        image isn't currently shown here (e.g. it's disabled)."""
+        self.clearSelection()
+        for i in range(self.count()):
+            item = self.item(i)
+            if item.data(ID_ROLE) == image_id:
+                item.setSelected(True)
+                self.setCurrentItem(item)
+                self.scrollToItem(item)
+                return True
+        return False
 
     # -- manual drag-to-reorder --------------------------------------------
     def mousePressEvent(self, event):
@@ -114,4 +170,4 @@ class ThumbnailList(QListWidget):
 
     # -- internals --------------------------------------------------------
     def _emit_order(self, *args) -> None:
-        self.orderChanged.emit(self.image_paths())
+        self.orderChanged.emit(self.image_ids())

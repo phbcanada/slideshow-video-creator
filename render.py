@@ -20,7 +20,15 @@ from pathlib import Path
 
 from models import Project, Clip
 
-MIN_XFADE = 0.05  # ffmpeg xfade needs a nonzero duration; treat shorter as a hard cut
+# ffmpeg's xfade filter requires a nonzero duration. A true hard cut (fade=0)
+# gets floored to this instead — one or two frames, imperceptible as a
+# crossfade but keeps every transition in the chain using the same filter.
+# (Earlier this used `concat` for near-zero overlaps and `xfade` for real
+# ones, chained together — but concat's output has a different internal
+# timebase than xfade expects, so mixing them in one chain makes ffmpeg
+# fail with "First input link main timebase ... do not match ... xfade
+# timebase". Always using xfade sidesteps that entirely.)
+MIN_XFADE = 0.05
 
 
 def _scale_pad_filter(w: int, h: int, fit: str, bg: str = "black") -> str:
@@ -47,7 +55,7 @@ def build_ffmpeg_command(project: Project, output_path: str) -> list[str]:
 
     w, h = project.resolution
     fps = project.fps
-    clips: list[Clip] = sorted(project.clips(), key=lambda c: c.start)
+    clips: list[Clip] = sorted(project.rendered_clips(), key=lambda c: c.start)
     t0 = clips[0].start
 
     cmd = ["ffmpeg", "-y"]
@@ -67,20 +75,25 @@ def build_ffmpeg_command(project: Project, output_path: str) -> list[str]:
         a, b = clips[i], clips[i + 1]
         overlap = a.end - b.start
         offset = b.start - t0
+        duration = max(overlap, MIN_XFADE)
         out_label = f"x{i}"
-        if overlap < MIN_XFADE:
-            # Hard cut: just concat instead of crossfading a near-zero overlap.
-            filter_parts.append(
-                f"[{running_label}][v{i+1}]concat=n=2:v=1:a=0[{out_label}]"
-            )
-        else:
-            filter_parts.append(
-                f"[{running_label}][v{i+1}]xfade=transition=fade:"
-                f"duration={overlap:.6f}:offset={offset:.6f}[{out_label}]"
-            )
+        filter_parts.append(
+            f"[{running_label}][v{i+1}]xfade=transition=fade:"
+            f"duration={duration:.6f}:offset={offset:.6f}[{out_label}]"
+        )
         running_label = out_label
 
     final_video_label = running_label if len(clips) > 1 else "v0"
+
+    # `-t` below only *caps* the output; it doesn't pad short content up to
+    # that length. Each xfade transition can shave a fraction of a frame off
+    # the synthesized video versus the mathematically intended duration
+    # (frame-quantization, most noticeable with many hard cuts at low fps),
+    # so pad with a few extra seconds of cloned last-frame before the final
+    # trim guarantees we always hit the exact requested duration rather than
+    # occasionally coming up short.
+    filter_parts.append(f"[{final_video_label}]tpad=stop_mode=clone:stop_duration=5[vpad]")
+    final_video_label = "vpad"
 
     # audio: mix tracks (each delayed to its `start`), trimmed to project duration
     total_duration = project.duration
@@ -98,11 +111,17 @@ def build_ffmpeg_command(project: Project, output_path: str) -> list[str]:
             amix_inputs.append(f"[a{i}]")
         if len(amix_inputs) > 1:
             filter_parts.append(
-                f"{''.join(amix_inputs)}amix=inputs={len(amix_inputs)}:normalize=0[aout]"
+                f"{''.join(amix_inputs)}amix=inputs={len(amix_inputs)}:normalize=0[amix]"
             )
-            audio_label = "aout"
+            audio_label = "amix"
         else:
             audio_label = "a0"
+        # Pad with silence in case the audio track(s) are shorter than the
+        # slideshow (same reasoning as the video tpad above) — apad with no
+        # explicit duration pads indefinitely, so it's the final -t cap that
+        # actually determines where it stops.
+        filter_parts.append(f"[{audio_label}]apad[apadded]")
+        audio_label = "apadded"
     else:
         audio_label = None
 

@@ -21,6 +21,7 @@ NORMAL_LINE_PEN = pg.mkPen("#ffcc00", width=2)
 SELECTED_LINE_PEN = pg.mkPen("#ff4444", width=3)
 NORMAL_REGION_BRUSH = pg.mkBrush(255, 200, 0, 60)
 SELECTED_REGION_BRUSH = pg.mkBrush(255, 60, 60, 100)
+PLAYHEAD_PEN = pg.mkPen("#4be34b", width=2)
 
 # Zoom bounds for the timeline. Max zoom-out is capped at the whole
 # waveform (maxXRange=duration) so scrolling out stops at the "100%" view
@@ -34,6 +35,7 @@ MIN_ZOOM_SECONDS = 1.0
 class TimelineWidget(QWidget):
     boundaryMoved = Signal(int, float)   # index, new_time
     boundaryClicked = Signal(int)
+    seekRequested = Signal(float)        # user dragged the playhead to this time
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -45,6 +47,7 @@ class TimelineWidget(QWidget):
         self._lines: List[pg.InfiniteLine] = []
         self._regions: List[pg.LinearRegionItem] = []
         self._selected_index: Optional[int] = None
+        self._playhead: Optional[pg.InfiniteLine] = None
 
         self.plot = pg.PlotWidget(background="#1e1e1e")
         self.plot.setMouseEnabled(x=True, y=False)
@@ -55,6 +58,13 @@ class TimelineWidget(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(self.plot)
+
+        # Double-click-to-seek on open waveform. Transition markers and the
+        # playhead already handle their own clicks/drags via their own
+        # per-item signals (sigClicked / sigPositionChangeFinished); this
+        # is scene-level and only acts when the double-click didn't land
+        # near one of those.
+        self.plot.scene().sigMouseClicked.connect(self._on_scene_clicked)
 
     # -- waveform ---------------------------------------------------------
     def set_waveform(self, envelope: np.ndarray, duration: float) -> None:
@@ -69,6 +79,20 @@ class TimelineWidget(QWidget):
             fillLevel=0, brush=pg.mkBrush(90, 169, 230, 80),
         )
         self.plot.addItem(curve)
+
+        # plot.clear() above wipes every item, so the playhead (like the
+        # curve) needs recreating here. Kept separate from self._lines /
+        # self._regions so _redraw_markers() — called whenever a boundary
+        # or fade is edited — never touches it.
+        self._playhead = pg.InfiniteLine(
+            pos=0.0, angle=90, movable=True, pen=PLAYHEAD_PEN, bounds=[0, duration],
+        )
+        self._playhead.setZValue(10)  # draw above the transition lines/regions
+        self._playhead.sigPositionChangeFinished.connect(
+            lambda: self.seekRequested.emit(float(self._playhead.value()))
+        )
+        self.plot.addItem(self._playhead)
+
         self.plot.setXRange(0, duration)
         view_box = self.plot.getPlotItem().getViewBox()
         if duration > 0:
@@ -78,6 +102,38 @@ class TimelineWidget(QWidget):
                 maxXRange=duration,
             )
         self._redraw_markers()
+
+    # -- playback ---------------------------------------------------------
+    def set_playhead(self, t: float) -> None:
+        """Move the playhead to `t` without emitting seekRequested (that's
+        only for user-initiated drags — see the sigPositionChangeFinished
+        wiring above, which setPos here does not trigger)."""
+        if self._playhead is not None:
+            self._playhead.setPos(t)
+
+    def autoscroll_to_playhead(self, t: float) -> None:
+        self._recenter_if_offscreen(t)
+
+    def _on_scene_clicked(self, ev) -> None:
+        if self._duration <= 0 or not ev.double() or ev.button() != Qt.LeftButton:
+            return
+        view_box = self.plot.getPlotItem().getViewBox()
+        if not view_box.sceneBoundingRect().contains(ev.scenePos()):
+            return  # double-click landed outside the plot area entirely
+
+        t = float(view_box.mapSceneToView(ev.scenePos()).x())
+
+        # Leave it alone if the click is close enough to an existing
+        # transition marker that it was probably aimed at that marker, not
+        # the open waveform behind it. "Close" is judged in screen pixels
+        # (via viewPixelSize) so it means the same thing at any zoom level.
+        px_width, _ = view_box.viewPixelSize()
+        tolerance = px_width * 8
+        if any(abs(t - b) <= tolerance for b in self._boundaries):
+            return
+
+        t = max(0.0, min(t, self._duration))
+        self.seekRequested.emit(t)
 
     # -- boundaries ---------------------------------------------------------
     def set_boundaries(self, boundaries: List[float], fades: List[float]) -> None:
@@ -176,8 +232,15 @@ class TimelineWidget(QWidget):
             return
         self._selected_index = index
         self._apply_selection_highlight()
+        self._recenter_if_offscreen(self._boundaries[index])
 
-        t = self._boundaries[index]
+    def _recenter_if_offscreen(self, t: float) -> None:
+        """Re-center the view (same zoom level) on `t`, but only if it's
+        currently outside the visible range — used both when a transition
+        is revealed via selection sync and, during playback, to autoscroll
+        as the playhead moves. Only acting once the target leaves view
+        (rather than continuously re-centering every tick) is what gives
+        playback its "page forward" scroll behavior for free."""
         view_box = self.plot.getPlotItem().getViewBox()
         (x_min, x_max), _ = view_box.viewRange()
         if x_min <= t <= x_max:

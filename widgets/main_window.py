@@ -22,8 +22,9 @@ import sys
 from pathlib import Path
 from typing import List, Optional
 
-from PySide6.QtCore import Qt, QProcess, QTimer
-from PySide6.QtGui import QColor
+from PySide6.QtCore import Qt, QProcess, QTimer, QUrl, QSettings
+from PySide6.QtGui import QColor, QDesktopServices, QKeySequence, QShortcut
+from PySide6.QtMultimedia import QMediaPlayer, QAudioOutput
 from PySide6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QTableWidget,
     QTableWidgetItem, QDoubleSpinBox, QCheckBox, QFileDialog, QMessageBox,
@@ -37,6 +38,12 @@ from widgets.timeline import TimelineWidget
 
 DEFAULT_FADE = 0.5
 RENDER_SCRIPT = Path(__file__).resolve().parent.parent / "render.py"
+PLAYHEAD_TICK_MS = 33  # ~30fps playhead/autoscroll updates while playing
+
+
+def _fmt_time(seconds: float) -> str:
+    seconds = max(0, int(seconds))
+    return f"{seconds // 60}:{seconds % 60:02d}"
 
 
 class MainWindow(QMainWindow):
@@ -57,8 +64,41 @@ class MainWindow(QMainWindow):
         self._render_canceled = False
         self._syncing_selection = False  # re-entrancy guard for thumbnail <-> image-list selection sync
 
+        self.player = QMediaPlayer(self)
+        self.audio_output = QAudioOutput(self)
+        self.player.setAudioOutput(self.audio_output)
+        self.player.playbackStateChanged.connect(self._on_playback_state_changed)
+        self.player.mediaStatusChanged.connect(self._on_media_status_changed)
+        self._playback_timer = QTimer(self)
+        self._playback_timer.setInterval(PLAYHEAD_TICK_MS)
+        self._playback_timer.timeout.connect(self._on_playback_tick)
+
         self._build_ui()
         self._build_menu()
+
+        # Window-scoped, not tied to any one widget's focus — but a widget
+        # that has its own meaning for Space (a focused checkbox toggling,
+        # a focused button activating) still gets first refusal, since Qt
+        # only falls through to shortcuts once the focused widget declines
+        # the key event.
+        self._play_pause_shortcut = QShortcut(QKeySequence(Qt.Key_Space), self)
+        self._play_pause_shortcut.activated.connect(self._toggle_playback)
+
+        self._restore_window_state()
+
+    # -- window geometry persistence ---------------------------------------
+    def _restore_window_state(self) -> None:
+        """Restore position/size from the last session, if any (first run,
+        or a settings file that's been cleared, just keeps the resize(...)
+        default set above)."""
+        settings = QSettings()
+        geometry = settings.value("window/geometry")
+        if geometry is not None:
+            self.restoreGeometry(geometry)
+
+    def closeEvent(self, event) -> None:
+        QSettings().setValue("window/geometry", self.saveGeometry())
+        super().closeEvent(event)
 
     # -- CLI entry point ---------------------------------------------------
     def load_project(self, path: str) -> None:
@@ -77,6 +117,7 @@ class MainWindow(QMainWindow):
         if project.audio_tracks:
             self.audio_path = project.audio_tracks[0].path
             self.timeline.set_waveform(extract_envelope(self.audio_path), project.duration)
+            self._load_audio_into_player()
         self.audio_duration = project.duration
         self.boundaries = [t.at for t in project.transitions]
         self.fades = [t.fade for t in project.transitions]
@@ -100,7 +141,18 @@ class MainWindow(QMainWindow):
         self.timeline = TimelineWidget()
         self.timeline.boundaryMoved.connect(self._on_boundary_moved)
         self.timeline.boundaryClicked.connect(self._on_transition_clicked)
+        self.timeline.seekRequested.connect(self._on_seek_requested)
         root.addWidget(self.timeline, stretch=3)
+
+        transport = QHBoxLayout()
+        self.play_btn = QPushButton("Play")
+        self.play_btn.setEnabled(False)
+        self.play_btn.clicked.connect(self._toggle_playback)
+        transport.addWidget(self.play_btn)
+        self.time_label = QLabel("0:00 / 0:00")
+        transport.addWidget(self.time_label)
+        transport.addStretch(1)
+        root.addLayout(transport)
 
         # "Image list": one row per image (enable checkbox, filename, fade
         # into the next image), including disabled images — it's the only
@@ -170,6 +222,7 @@ class MainWindow(QMainWindow):
             return
         self.audio_path = path
         self.timeline.set_waveform(envelope, self.audio_duration)
+        self._load_audio_into_player()
         self.duration_label.setText(f"Duration: {self.audio_duration:.1f}s")
         self._reset_boundaries_if_needed(force=True)
         self._sync_ui_from_state()
@@ -208,6 +261,49 @@ class MainWindow(QMainWindow):
         self.current_project_path = path
         self.statusBar().showMessage(f"Saved {path}", 5000)
 
+    # -- playback -----------------------------------------------------
+    def _load_audio_into_player(self):
+        self.player.setSource(QUrl.fromLocalFile(self.audio_path))
+        self.play_btn.setEnabled(True)
+        self.time_label.setText(f"0:00 / {_fmt_time(self.audio_duration)}")
+
+    def _toggle_playback(self):
+        if not self.play_btn.isEnabled():
+            return  # no audio loaded yet
+        if self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+            self.player.pause()
+        else:
+            self.player.play()
+
+    def _on_playback_state_changed(self, state):
+        if state == QMediaPlayer.PlaybackState.PlayingState:
+            self.play_btn.setText("Pause")
+            self._playback_timer.start()
+        else:
+            self.play_btn.setText("Play")
+            self._playback_timer.stop()
+
+    def _on_media_status_changed(self, status):
+        if status == QMediaPlayer.MediaStatus.EndOfMedia:
+            self.player.setPosition(0)
+            self.timeline.set_playhead(0.0)
+
+    def _on_playback_tick(self):
+        t = self.player.position() / 1000.0
+        self.timeline.set_playhead(t)
+        self.timeline.autoscroll_to_playhead(t)
+        self.time_label.setText(f"{_fmt_time(t)} / {_fmt_time(self.audio_duration)}")
+
+    def _on_seek_requested(self, t: float):
+        """User either dragged the playhead line, or double-clicked open
+        waveform, to request a seek. On a drag the playhead is already
+        visually at `t` (that's what was dragged); set_playhead() here is
+        a no-op in that case and the one that actually matters for a
+        double-click seek, where nothing has moved the line yet."""
+        self.player.setPosition(int(t * 1000))
+        self.timeline.set_playhead(t)
+        self.time_label.setText(f"{_fmt_time(t)} / {_fmt_time(self.audio_duration)}")
+
     # -- rendering (out-of-process, via render.py) -------------------------
     def render_project(self):
         if not self.current_project_path:
@@ -217,7 +313,13 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "Already rendering", "A render is already in progress.")
             return
 
-        json_path = Path(self.current_project_path)
+        # Resolve to an absolute path up front: self.current_project_path
+        # can be relative (e.g. a relative path passed on the command
+        # line), and QUrl.fromLocalFile() — used later to open the
+        # rendered video — needs an absolute path to build a valid file://
+        # URL. A relative one produces a URL most OS handlers silently
+        # fail to open.
+        json_path = Path(self.current_project_path).resolve()
         output_path = json_path.with_suffix(".mp4")
 
         self._render_canceled = False
@@ -264,11 +366,42 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("Render canceled", 5000)
         elif exit_code == 0:
             self.statusBar().showMessage(f"Rendered {output_path}", 8000)
+            self._show_render_complete_dialog(output_path)
         else:
             err = bytes(proc.readAllStandardError()).decode(errors="replace")
             QMessageBox.critical(self, "Render failed", err[-3000:] or f"ffmpeg exited with code {exit_code}.")
             self.statusBar().showMessage("Render failed", 8000)
         self.render_process = None
+
+    def _show_render_complete_dialog(self, output_path: Path) -> None:
+        box = QMessageBox(self)
+        box.setWindowTitle("Render Complete")
+        box.setText(f"Render {output_path.name} completed successfully.")
+        open_btn = box.addButton("Open Video", QMessageBox.ActionRole)
+        continue_btn = box.addButton("Continue", QMessageBox.RejectRole)
+        box.setDefaultButton(continue_btn)  # Enter just dismisses, doesn't launch a player
+        # Wire the button's own clicked signal directly rather than
+        # comparing box.clickedButton() to open_btn after exec() returns —
+        # QMessageBox/QAbstractButton wrapper-object comparisons across
+        # PySide6's Qt/Python boundary aren't reliably `is`-safe, and this
+        # sidesteps the question entirely: it only ever fires for this
+        # exact button.
+        open_btn.clicked.connect(lambda: self._open_video(output_path))
+        box.exec()
+
+    def _open_video(self, output_path: Path) -> None:
+        # QDesktopServices.openUrl hands the file to the OS's default
+        # handler for it — the Qt-portable equivalent of `open` on macOS,
+        # `start` on Windows, and `xdg-open` (or whatever the desktop
+        # environment uses) on Linux — so no platform branching is needed.
+        # It returns False on failure instead of raising, so surface that
+        # rather than failing silently.
+        if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(output_path))):
+            QMessageBox.warning(
+                self, "Couldn't open video",
+                f"Your system didn't open:\n{output_path}\n\n"
+                "The render itself succeeded — you may need to open the file manually.",
+            )
 
     # -- state sync -----------------------------------------------------
     def _on_order_changed(self, ids: List[int]):

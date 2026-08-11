@@ -19,6 +19,12 @@ def main():
     args, qt_args = ap.parse_known_args()
 
     app = QApplication([sys.argv[0]] + qt_args)
+    # Needed for QSettings' default constructor (used in MainWindow to
+    # remember window position/size) to know where to store things —
+    # ~/Library/Preferences/... on macOS, ~/.config/... on Linux, the
+    # registry on Windows.
+    app.setOrganizationName("phbcanada")
+    app.setApplicationName("SlideshowEditor")
     win = MainWindow()
     if args.project_json:
         win.load_project(args.project_json)

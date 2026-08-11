@@ -21,7 +21,7 @@ def get_duration(path: str) -> float:
     return float(json.loads(out.stdout)["format"]["duration"])
 
 
-def extract_envelope(path: str, num_points: int = 2000, sample_rate: int = 22050) -> np.ndarray:
+def extract_envelope(path: str, num_points: int = 6000, sample_rate: int = 22050) -> np.ndarray:
     """Decode audio to mono PCM via ffmpeg and return a normalized (0..1)
     RMS envelope with `num_points` buckets spanning the whole file.
     """

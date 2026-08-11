@@ -22,6 +22,14 @@ SELECTED_LINE_PEN = pg.mkPen("#ff4444", width=3)
 NORMAL_REGION_BRUSH = pg.mkBrush(255, 200, 0, 60)
 SELECTED_REGION_BRUSH = pg.mkBrush(255, 60, 60, 100)
 
+# Zoom bounds for the timeline. Max zoom-out is capped at the whole
+# waveform (maxXRange=duration) so scrolling out stops at the "100%" view
+# instead of continuing into empty space. Min zoom-in is capped at this
+# many seconds of visible audio — well above typical fade durations, so
+# there's still plenty of room to fine-tune one transition, but the view
+# can't be zoomed down to uselessness.
+MIN_ZOOM_SECONDS = 1.0
+
 
 class TimelineWidget(QWidget):
     boundaryMoved = Signal(int, float)   # index, new_time
@@ -62,6 +70,13 @@ class TimelineWidget(QWidget):
         )
         self.plot.addItem(curve)
         self.plot.setXRange(0, duration)
+        view_box = self.plot.getPlotItem().getViewBox()
+        if duration > 0:
+            view_box.setLimits(
+                xMin=0, xMax=duration,
+                minXRange=min(MIN_ZOOM_SECONDS, duration),
+                maxXRange=duration,
+            )
         self._redraw_markers()
 
     # -- boundaries ---------------------------------------------------------

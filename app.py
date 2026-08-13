@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """Entry point for the slideshow editor GUI.
 
     python app.py                  # start empty

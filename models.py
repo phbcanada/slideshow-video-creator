@@ -5,14 +5,34 @@ The GUI edits an in-memory Project. Project.save() writes the render
 instructions to JSON; a separate renderer (render.py) consumes that JSON
 and produces the final video. The editor never touches ffmpeg directly.
 
-Schema (v2): images are ordered, and cut points between them are stored as
-*transitions* — a nominal time ("at") plus a fade duration, expressed once
-per transition rather than as separate start/end/fade_in/fade_out on each
-clip. There is nothing else in the file that encodes the same overlap
-twice, so hand-editing a single fade value can't put the file in an
-inconsistent state the way the old start/end + fade_in/fade_out encoding
-could. Absolute on-screen start/end per image is *derived* (see
+Schema (v3): images are ordered, and each image owns exactly one
+*transition* — its own "exit marker" — giving N transitions for N images
+(not N-1). For every image but the last, the transition's `at` is the cut
+point shared with the next image, and its fade is a normal, symmetric
+crossfade centered on `at`. The *last* image's transition is different: it
+has no "next image" to share a cut with, so it instead marks that image's
+own exit from the whole slideshow — `at` defaults to the full project
+duration (so by default it behaves exactly like a hard stop at the end,
+identical to the old N-1 scheme) but can be dragged earlier and given a
+fade, which fades that final image out to `background_color` instead of
+crossfading into anything. There is nothing else in the file that encodes
+the same overlap twice, so hand-editing a single fade value can't put the
+file in an inconsistent state the way the old start/end + fade_in/fade_out
+encoding could. Absolute on-screen start/end per image is *derived* (see
 Project.clips()), never stored.
+
+Older files saved under the previous N-1-transition scheme are migrated on
+load (see Project.from_dict()): a trailing transition is appended at
+`at=duration, fade=0`, which reproduces the old file's exact visual/render
+behavior under the new scheme.
+
+Intro/outro title cards (intro_outro.py) are deliberately *not* part of
+this schema — that config lives in its own separate JSON file, loaded only
+when a "Render with Titles" pass is requested (see render.py's
+`titles_config_path` and MainWindow.render_with_titles()). Keeping it out
+of the project file means an ordinary render never pays for it (loading
+Pillow/matplotlib, probing the intermediate file, compositing) unless it's
+actually been asked for.
 """
 from __future__ import annotations
 
@@ -23,7 +43,7 @@ from pathlib import Path
 from typing import List, Tuple
 
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 
 @dataclass
@@ -56,11 +76,21 @@ class ImageSlide:
 
 @dataclass
 class Transition:
-    """Cut point between image i and image i+1.
+    """Image i's own exit marker — there is exactly one of these per image,
+    including the last.
 
-    `at` is the nominal cut time on the master timeline (seconds). `fade`
-    is the crossfade duration, centered on `at`: image i is on screen until
-    at + fade/2, image i+1 starts at at - fade/2. fade=0 is a hard cut.
+    For every image but the last, `at` is the cut point shared with image
+    i+1, and `fade` is a symmetric crossfade centered on `at`: image i is
+    on screen until at + fade/2, image i+1 starts at at - fade/2. fade=0 is
+    a hard cut.
+
+    For the *last* image, there's no next image to share a cut with, so
+    `at`/`fade` instead describe that image's own exit from the slideshow:
+    the fade happens entirely *before* `at` (image visible until
+    at - fade, then fading to `background_color`, fully faded by `at`) and
+    `at` defaults to the full project duration with fade=0 — a hard stop
+    at the very end, i.e. no visible change from before this image had its
+    own marker at all.
     """
     at: float
     fade: float = 0.0
@@ -108,24 +138,32 @@ class Project:
     def clips(self) -> List[Clip]:
         """Compute absolute on-screen start/end per image from images +
         transitions + duration. This is the only place start/end exist.
+
+        Assumes len(transitions) == len(images) (one exit marker per
+        image, including the last) — validate() checks this, and
+        from_dict() migrates older N-1-transition files up to it on load,
+        so by the time this runs the invariant should already hold.
         """
         n = len(self.images)
         if n == 0:
             return []
-        if n == 1:
-            return [Clip(image=self.images[0].path, start=0.0, end=self.duration, fit=self.images[0].fit)]
 
         starts = [0.0] * n
         ends = [0.0] * n
-        for i, t in enumerate(self.transitions):
+        for i in range(n - 1):
+            t = self.transitions[i]
             ends[i] = t.at + t.fade / 2
             starts[i + 1] = t.at - t.fade / 2
-        ends[n - 1] = self.duration
+        # Last image's own exit marker: asymmetric, unlike the shared
+        # interior cuts above — the fade happens entirely *before* `at`
+        # (fading to background_color, see render.py), so the clip's own
+        # end is simply `at`, not `at + fade/2`.
+        ends[n - 1] = self.transitions[n - 1].at
 
         clips = []
         for i, img in enumerate(self.images):
             fade_in = self.transitions[i - 1].fade if i > 0 else 0.0
-            fade_out = self.transitions[i].fade if i < n - 1 else 0.0
+            fade_out = self.transitions[i].fade
             clips.append(Clip(
                 image=img.path, start=starts[i], end=ends[i],
                 fade_in=fade_in, fade_out=fade_out, fit=img.fit,
@@ -133,24 +171,63 @@ class Project:
         return clips
 
     def rendered_clips(self) -> List[Clip]:
-        """clips(), minus disabled images, with the freed-up time absorbed
-        by their neighbors so the result is gapless: where two surviving
-        clips already overlapped (no disabled image sat between them) the
-        original crossfade is kept as-is; where a disabled image left a
-        hole, that hole is split evenly between the two neighbors with a
-        hard cut at the midpoint. This is what render.py actually renders.
+        """What render.py actually renders: disabled images have *zero*
+        effect on surviving images' timing, as if they (and their own
+        transition markers) had simply been deleted from the project
+        outright, rather than merely hidden. They're kept in the file only
+        so the user can re-enable one later without having lost its own
+        marker — but while disabled, neither their own on-screen time nor
+        their own marker plays any part in this computation.
+
+        Concretely: this re-runs the same boundary math as clips() above
+        (each surviving image's own marker describes its exit into
+        whatever is now its immediate successor), but over the *enabled-
+        only* subsequence of (image, transition) pairs, rather than over
+        the full list. A surviving image's own marker always describes its
+        exit into the next surviving image, no matter how many disabled
+        images used to sit in between — so two enabled images that were
+        never adjacent in the authored list can end up directly crossfaded
+        into each other here, using the earlier image's own fade value.
+
+        The one exception: if everything *after* the last surviving image
+        is disabled, that image implicitly becomes the new last image of
+        the show. Reinterpreting whatever mid-show crossfade value its own
+        marker happened to hold under the true-last-image's asymmetric
+        "fade to background before `at`" rule would be surprising, so it
+        instead gets the same default a genuinely-last image gets: play
+        out to `duration` with no fade, exactly as if its own marker had
+        never been set at all.
         """
-        kept = [c for c, img in zip(self.clips(), self.images) if img.enabled]
-        if not kept:
+        n = len(self.images)
+        enabled_idx = [i for i, img in enumerate(self.images) if img.enabled]
+        if not enabled_idx:
             return []
-        result = [Clip(**vars(c)) for c in kept]
-        for a, b in zip(result, result[1:]):
-            gap = b.start - a.end
-            if gap > 0:
-                mid = a.end + gap / 2
-                a.end, a.fade_out = mid, 0.0
-                b.start, b.fade_in = mid, 0.0
-        return result
+
+        m = len(enabled_idx)
+        starts = [0.0] * m
+        ends = [0.0] * m
+        for k in range(m - 1):
+            t = self.transitions[enabled_idx[k]]
+            ends[k] = t.at + t.fade / 2
+            starts[k + 1] = t.at - t.fade / 2
+
+        last_i = enabled_idx[-1]
+        is_true_last = last_i == n - 1
+        ends[m - 1] = self.transitions[last_i].at if is_true_last else self.duration
+
+        clips = []
+        for k, i in enumerate(enabled_idx):
+            img = self.images[i]
+            fade_in = self.transitions[enabled_idx[k - 1]].fade if k > 0 else 0.0
+            if k == m - 1:
+                fade_out = self.transitions[i].fade if is_true_last else 0.0
+            else:
+                fade_out = self.transitions[i].fade
+            clips.append(Clip(
+                image=img.path, start=starts[k], end=ends[k],
+                fade_in=fade_in, fade_out=fade_out, fit=img.fit,
+            ))
+        return clips
 
     # -- validation -------------------------------------------------------
     def validate(self) -> List[str]:
@@ -159,9 +236,10 @@ class Project:
         n = len(self.images)
         if n == 0:
             problems.append("Project has no images.")
-        if len(self.transitions) != max(0, n - 1):
+        if len(self.transitions) != n:
             problems.append(
-                f"Expected {max(0, n - 1)} transitions for {n} images, found {len(self.transitions)}."
+                f"Expected {n} transitions (one exit marker per image) for {n} images, "
+                f"found {len(self.transitions)}."
             )
         if self.duration <= 0:
             problems.append("Project duration must be > 0.")
@@ -197,11 +275,25 @@ class Project:
         # the structural checks above pass, otherwise clips() itself may
         # raise or produce nonsense.
         if not problems:
-            for c in self.clips():
+            clips = self.clips()
+            for i, c in enumerate(clips):
                 if c.duration <= 0:
                     problems.append(
                         f"Image {c.image!r} has non-positive on-screen duration "
                         f"({c.duration:.2f}s) — its neighboring fades overlap too much."
+                    )
+                elif i == len(clips) - 1 and c.fade_out > c.duration + 1e-9:
+                    # The last image's exit fade is asymmetric (entirely
+                    # before its cut time, see Transition's docstring) —
+                    # unlike an interior crossfade, there's no neighbor on
+                    # the other side to share the overlap with, so the
+                    # fade has to fit inside this clip's own duration or
+                    # it'll be cut off mid-fade rather than reaching
+                    # background_color in time.
+                    problems.append(
+                        f"Image {c.image!r}'s exit fade ({c.fade_out:.2f}s) is longer than its "
+                        f"own on-screen duration ({c.duration:.2f}s) — shorten the fade or give "
+                        f"the image more on-screen time."
                     )
             if not any(img.enabled for img in self.images):
                 problems.append("No enabled images to render.")
@@ -223,14 +315,26 @@ class Project:
 
     @classmethod
     def from_dict(cls, d: dict) -> "Project":
+        duration = float(d.get("duration", 0.0))
+        images = [ImageSlide.from_dict(i) for i in d.get("images", [])]
+        transitions = [Transition.from_dict(t) for t in d.get("transitions", [])]
+
+        # Migrate older files saved under the N-1-transition scheme (no
+        # marker of its own for the last image) up to the current
+        # N-transition scheme, by giving the last image the marker it
+        # implicitly always had: a hard stop at the end of the project.
+        # This reproduces the old file's exact visual/render behavior.
+        if images and len(transitions) == len(images) - 1:
+            transitions.append(Transition(at=duration, fade=0.0))
+
         return cls(
             resolution=tuple(d.get("resolution", (1920, 1080))),
             fps=d.get("fps", 30),
-            duration=float(d.get("duration", 0.0)),
+            duration=duration,
             background_color=d.get("background_color", "black"),
             audio_tracks=[AudioTrack.from_dict(t) for t in d.get("audio_tracks", [])],
-            images=[ImageSlide.from_dict(i) for i in d.get("images", [])],
-            transitions=[Transition.from_dict(t) for t in d.get("transitions", [])],
+            images=images,
+            transitions=transitions,
             version=d.get("version", SCHEMA_VERSION),
         )
 

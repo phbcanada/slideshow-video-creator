@@ -1,12 +1,26 @@
 """Waveform + transition timeline widget.
 
-Shows the audio amplitude envelope. A slideshow with N images has N-1
-internal transition points ("boundaries") plus an implicit start (0) and
-end (audio duration). Each boundary has a nominal cut time and a fade
-duration; the fade is centered on the cut time and shown as a shaded
-region. Dragging a boundary line moves the cut time; fade duration is set
-numerically (see MainWindow's transition table) to avoid ambiguous
-click-and-drag-edge interactions.
+Shows the audio amplitude envelope. A slideshow with N images has N
+"boundaries" — one exit marker per image, including the last (see
+models.Transition). For every image but the last, a boundary's fade is
+centered on its cut time and shown as a symmetric shaded region. The
+*last* boundary is different: it's the last image's own exit from the
+slideshow, its fade happens entirely before its cut time (fading to
+background, not crossfading into anything), and its shaded region is
+drawn asymmetrically to match — see _redraw_markers(). Dragging a boundary
+line moves the cut time; fade duration is set numerically (see
+MainWindow's transition table) to avoid ambiguous click-and-drag-edge
+interactions.
+
+Boundaries always come in as the *full* N-length list regardless of which
+images are enabled/disabled (see MainWindow's docstring) — set_boundaries()
+also takes a same-length `active` mask, and a boundary whose entry is False
+(its own image is disabled) is tracked internally at its normal index but
+never actually added to the plot, so it's neither visible nor
+clickable/draggable. Keeping every boundary's index stable (rather than
+dropping inactive ones from the list) is what lets the rest of this widget
+and MainWindow keep treating "boundary index" and "image row index" as the
+same number everywhere else.
 """
 from __future__ import annotations
 
@@ -44,6 +58,7 @@ class TimelineWidget(QWidget):
         self._duration = 0.0
         self._boundaries: List[float] = []
         self._fades: List[float] = []
+        self._active: List[bool] = []
         self._lines: List[pg.InfiniteLine] = []
         self._regions: List[pg.LinearRegionItem] = []
         self._selected_index: Optional[int] = None
@@ -129,22 +144,36 @@ class TimelineWidget(QWidget):
         # (via viewPixelSize) so it means the same thing at any zoom level.
         px_width, _ = view_box.viewPixelSize()
         tolerance = px_width * 8
-        if any(abs(t - b) <= tolerance for b in self._boundaries):
+        active_boundaries = [
+            b for b, a in zip(self._boundaries, self._active or [True] * len(self._boundaries)) if a
+        ]
+        if any(abs(t - b) <= tolerance for b in active_boundaries):
             return
 
         t = max(0.0, min(t, self._duration))
         self.seekRequested.emit(t)
 
     # -- boundaries ---------------------------------------------------------
-    def set_boundaries(self, boundaries: List[float], fades: List[float]) -> None:
-        """boundaries: N-1 cut times for N images. fades: matching durations."""
+    def set_boundaries(
+        self, boundaries: List[float], fades: List[float], active: Optional[List[bool]] = None,
+    ) -> None:
+        """boundaries: N exit-marker times for N images (one per image,
+        including the last). fades: matching durations. active (optional,
+        same length): False for a boundary whose owning image is disabled,
+        which hides that marker instead of drawing it. Defaults to
+        all-True (every boundary shown) if omitted.
+        """
         assert len(boundaries) == len(fades)
+        if active is None:
+            active = [True] * len(boundaries)
+        assert len(active) == len(boundaries)
         if len(boundaries) != len(self._boundaries):
             # Structural change (images added/removed) — any prior
             # highlighted transition may no longer refer to the same one.
             self._selected_index = None
         self._boundaries = list(boundaries)
         self._fades = list(fades)
+        self._active = list(active)
         self._redraw_markers()
 
     def set_fade(self, index: int, duration: float) -> None:
@@ -160,14 +189,23 @@ class TimelineWidget(QWidget):
         self._regions = []
 
         for i, (b, f) in enumerate(zip(self._boundaries, self._fades)):
+            active = self._active[i] if i < len(self._active) else True
             selected = i == self._selected_index
+            # The last boundary is the last image's own exit marker: its
+            # fade happens entirely *before* its cut time (fading to
+            # background, see render.py), not centered on it — shade it
+            # asymmetrically to match, instead of the normal centered
+            # region used for every interior (shared, crossfade) boundary.
+            is_tail = i == len(self._boundaries) - 1
+            region_range = (b - f, b) if is_tail else (b - f / 2, b + f / 2)
             region = pg.LinearRegionItem(
-                values=(b - f / 2, b + f / 2),
+                values=region_range,
                 movable=False,
                 brush=SELECTED_REGION_BRUSH if selected else NORMAL_REGION_BRUSH,
                 pen=pg.mkPen(None),
             )
-            self.plot.addItem(region)
+            if active:
+                self.plot.addItem(region)
             self._regions.append(region)
 
             line = pg.InfiniteLine(
@@ -184,14 +222,24 @@ class TimelineWidget(QWidget):
             # part of the API than the drag signals.
             if hasattr(line, "sigClicked"):
                 line.sigClicked.connect(lambda ln, ev, idx=i: self._on_line_clicked(idx))
-            self.plot.addItem(line)
+            # Inactive (neighboring image disabled) markers are built but
+            # never added to the plot — they stay at their normal index in
+            # self._lines/self._regions (everything elsewhere in this
+            # class, and MainWindow, indexes by boundary position), but an
+            # item that was never added to the scene can't be seen, clicked,
+            # or dragged, which is exactly "removed from the timeline" from
+            # the user's point of view without disturbing that indexing.
+            if active:
+                self.plot.addItem(line)
             self._lines.append(line)
 
     def _on_line_moved(self, index: int, line: pg.InfiniteLine) -> None:
         new_time = float(line.value())
         self._boundaries[index] = new_time
         f = self._fades[index]
-        self._regions[index].setRegion((new_time - f / 2, new_time + f / 2))
+        is_tail = index == len(self._boundaries) - 1
+        region_range = (new_time - f, new_time) if is_tail else (new_time - f / 2, new_time + f / 2)
+        self._regions[index].setRegion(region_range)
         self.boundaryMoved.emit(index, new_time)
 
     def _on_line_clicked(self, index: int) -> None:

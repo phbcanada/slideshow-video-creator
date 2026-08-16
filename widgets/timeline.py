@@ -45,6 +45,49 @@ PLAYHEAD_PEN = pg.mkPen("#4be34b", width=2)
 # can't be zoomed down to uselessness.
 MIN_ZOOM_SECONDS = 1.0
 
+# Fraction of the currently visible time range panned per "notch" of wheel
+# rotation (Qt reports one notch as an angleDelta() of 120) when scrolling
+# horizontally. Expressed as a fraction rather than a fixed number of
+# seconds so a swipe pans by the same felt amount whether the view is
+# zoomed all the way out or in tight on one transition.
+PAN_FRACTION_PER_NOTCH = 0.15
+
+
+class _TimelineViewBox(pg.ViewBox):
+    """pg.ViewBox's own wheelEvent zooms on *any* wheel axis, vertical or
+    horizontal — which means a Magic Mouse's native left/right scroll
+    gesture (or a trackpad's two-finger horizontal swipe) zooms the
+    timeline instead of scrolling it, unlike every other horizontally-
+    scrollable list in this app (e.g. the thumbnail strip). This override
+    keeps vertical wheel motion zooming as before, but routes horizontal
+    motion to panning instead.
+
+    Note this handler receives a QGraphicsSceneWheelEvent, not a plain
+    QWheelEvent — items inside a QGraphicsScene (ViewBox included) get
+    events translated into that older, scene-specific type, which never
+    picked up Qt's newer two-axis angleDelta() API and still only exposes
+    a single delta() + orientation() pair (this is also why pyqtgraph's
+    own ViewBox.wheelEvent, called below via super(), reads ev.delta()
+    rather than ev.angleDelta()). A compound gesture with motion on both
+    axes arrives as two separate wheelEvent calls, one per orientation,
+    rather than one event carrying both — so there's no magnitude
+    comparison to make here, just a branch on which axis this particular
+    event represents.
+    """
+
+    def wheelEvent(self, ev, axis=None):
+        if ev.orientation() == Qt.Horizontal:
+            width = self.viewRange()[0][1] - self.viewRange()[0][0]
+            # Negative sign: swiping left (negative delta) moves the
+            # visible window right, i.e. the waveform appears to follow
+            # the swipe direction, matching the thumbnail strip's own
+            # scroll feel. Flip the sign here if that ends up feeling
+            # backwards.
+            self.translateBy(x=-ev.delta() / 120.0 * PAN_FRACTION_PER_NOTCH * width)
+            ev.accept()
+            return
+        super().wheelEvent(ev, axis=axis)
+
 
 class TimelineWidget(QWidget):
     boundaryMoved = Signal(int, float)   # index, new_time
@@ -64,7 +107,7 @@ class TimelineWidget(QWidget):
         self._selected_index: Optional[int] = None
         self._playhead: Optional[pg.InfiniteLine] = None
 
-        self.plot = pg.PlotWidget(background="#1e1e1e")
+        self.plot = pg.PlotWidget(background="#1e1e1e", viewBox=_TimelineViewBox())
         self.plot.setMouseEnabled(x=True, y=False)
         self.plot.setYRange(0, 1.05)
         self.plot.showGrid(x=True, y=False, alpha=0.2)

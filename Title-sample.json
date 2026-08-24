@@ -1,0 +1,32 @@
+{
+  "intro": [
+    {
+      "title": "Landscapes of Canada",
+      "subtitle": "by Canadian Artist",
+      "background": "#111111",
+      "duration": 4.0,
+      "fade_in": 0.5,
+      "fade_out": 0.5,
+      "font_name": "Baskerville",
+      "font_style": "Italic",
+      "font_size": 96,
+      "subtitle_font_size": 72
+    }
+  ],
+  "outro": [
+    {
+      "title": "Thanks for watching!",
+      "subtitle": "Music: Canadian Musician",
+      "background": "#000000",
+      "duration": 5.0,
+      "fade_in": 0.5,
+      "fade_out": 1.5,
+      "font_name": "Baskerville",
+      "font_style": "Italic",
+      "font_size": 96,
+      "subtitle_font_size": 72
+    }
+  ]
+}
+
+
